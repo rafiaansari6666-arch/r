@@ -17,13 +17,17 @@ Also auto-loads any additional `.geojson` / `.gpkg` files placed in `data/gis/`.
 from __future__ import annotations
 
 import json
+import logging
 import re
+import zipfile
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 GIS_DIR = Path(__file__).resolve().parent.parent / "data" / "gis"
 
@@ -156,17 +160,103 @@ def load_permanent_gis_layers(gis_dir: Path = GIS_DIR) -> Dict[str, Any]:
     return {"wgs84": wgs84, "utm": utm, "geojson": geojson, "errors": errors}
 
 
+def _candidate_tabular_files(folder: Path) -> List[Path]:
+    """
+    Return sorted candidate Excel/CSV files in `folder`, excluding temporary
+    Microsoft Office lock files (e.g. `~$tanks.xlsx`), hidden files, and empty files.
+    """
+    if not folder.exists():
+        return []
+    candidates: List[Path] = []
+    for pattern in ("*.xlsx", "*.xls", "*.csv"):
+        for p in sorted(folder.glob(pattern)):
+            if not p.is_file():
+                continue
+            if p.name.startswith("~$") or p.name.startswith("."):
+                continue
+            try:
+                if p.stat().st_size == 0:
+                    continue
+            except OSError:
+                continue
+            candidates.append(p)
+    return candidates
+
+
+def _read_tabular_file(path: Path) -> pd.DataFrame:
+    """
+    Resiliently read an Excel (.xlsx/.xls) or CSV/HTML table by checking its
+    actual binary signature first, so corrupted or misnamed files don't raise
+    an unhandled ValueError.
+    """
+    suffix = path.suffix.lower()
+    head = path.read_bytes()[:64]
+
+    # 1. Real .xlsx / OOXML zip container
+    if zipfile.is_zipfile(path):
+        return pd.read_excel(path, engine="openpyxl")
+
+    # 2. Legacy .xls / OLE2 compound binary format
+    if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        return pd.read_excel(path, engine="xlrd")
+
+    # 3. Explicitly try openpyxl/xlrd matching extension before text fallback
+    if suffix == ".xlsx":
+        try:
+            return pd.read_excel(path, engine="openpyxl")
+        except Exception:
+            pass
+    elif suffix == ".xls":
+        try:
+            return pd.read_excel(path, engine="xlrd")
+        except Exception:
+            pass
+
+    # 4. Safe HTML table fallback (some exports save HTML with .xls/.xlsx extension)
+    lower_head = head.lower().lstrip()
+    if lower_head.startswith((b"<html", b"<!doctype", b"<table")):
+        tables = pd.read_html(path)
+        if tables:
+            return tables[0]
+        raise ValueError(f"No HTML table found in '{path.name}'.")
+
+    # 5. Safe CSV fallback (try common encodings)
+    last_err: Optional[Exception] = None
+    for enc in ("utf-8-sig", "utf-8", "cp1252", "latin1"):
+        try:
+            df = pd.read_csv(path, encoding=enc)
+            if df.shape[1] >= 2:
+                return df
+        except Exception as exc:
+            last_err = exc
+
+    raise ValueError(
+        f"Unable to parse '{path.name}' as Excel (.xlsx/.xls), HTML table, or CSV."
+        + (f" Last error: {last_err}" if last_err else "")
+    )
+
+
 def load_permanent_tanks(gis_dir: Path = GIS_DIR) -> pd.DataFrame:
     """Load permanent underground stormwater storage tank locations & capacities."""
+    empty_cols = ["Tank_ID", "Tank_Name", "Latitude", "Longitude", "Capacity"]
     tank_dir = gis_dir / "tanks"
-    if not tank_dir.exists():
-        return pd.DataFrame(columns=["Tank_ID", "Tank_Name", "Latitude", "Longitude", "Capacity"])
-    files = list(tank_dir.glob("*.xlsx")) + list(tank_dir.glob("*.csv"))
+    files = _candidate_tabular_files(tank_dir)
     if not files:
-        return pd.DataFrame(columns=["Tank_ID", "Tank_Name", "Latitude", "Longitude", "Capacity"])
+        return pd.DataFrame(columns=empty_cols)
 
-    f = files[0]
-    df = pd.read_excel(f) if f.suffix.lower() in (".xlsx", ".xls") else pd.read_csv(f)
+    df: Optional[pd.DataFrame] = None
+    for f in files:
+        try:
+            candidate = _read_tabular_file(f)
+            if candidate is not None and not candidate.empty:
+                df = candidate
+                break
+        except Exception as exc:
+            logger.warning("Skipping unreadable tanks file '%s': %s", f.name, exc)
+
+    if df is None or df.empty:
+        return pd.DataFrame(columns=empty_cols)
+
     df.columns = [str(c).strip() for c in df.columns]
 
     name_col = next((c for c in df.columns if "tank" in c.lower() or "name" in c.lower()), df.columns[0])
@@ -189,15 +279,25 @@ def load_permanent_tanks(gis_dir: Path = GIS_DIR) -> pd.DataFrame:
 
 def load_permanent_station_coords(gis_dir: Path = GIS_DIR) -> pd.DataFrame:
     """Load permanent Lahore station coordinates lookup for joining uploaded rainfall files."""
+    empty_cols = ["Station_Name", "Latitude", "Longitude"]
     coord_dir = gis_dir / "coordinates"
-    if not coord_dir.exists():
-        return pd.DataFrame(columns=["Station_Name", "Latitude", "Longitude"])
-    files = list(coord_dir.glob("*.xlsx")) + list(coord_dir.glob("*.csv"))
+    files = _candidate_tabular_files(coord_dir)
     if not files:
-        return pd.DataFrame(columns=["Station_Name", "Latitude", "Longitude"])
+        return pd.DataFrame(columns=empty_cols)
 
-    f = files[0]
-    df = pd.read_excel(f) if f.suffix.lower() in (".xlsx", ".xls") else pd.read_csv(f)
+    df: Optional[pd.DataFrame] = None
+    for f in files:
+        try:
+            candidate = _read_tabular_file(f)
+            if candidate is not None and not candidate.empty:
+                df = candidate
+                break
+        except Exception as exc:
+            logger.warning("Skipping unreadable station coordinates file '%s': %s", f.name, exc)
+
+    if df is None or df.empty:
+        return pd.DataFrame(columns=empty_cols)
+
     df.columns = [str(c).strip() for c in df.columns]
 
     st_col = next((c for c in df.columns if "station" in c.lower()), df.columns[0])
